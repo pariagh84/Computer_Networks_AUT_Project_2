@@ -36,23 +36,43 @@ class Client:
 
     def connect(self) -> None:
         """01. Start a connection from a fresh CLOSED client."""
-        # TODO 01
-        raise NotImplementedError("stage 01 / connect")
+        if self.state == "CLOSED":
+            self.emit(syn=True)
+            self.state = "SYN_SENT"
 
     def welcome(self, s: Segment) -> None:
         """01. Validate a SYN+ACK, establish state, emit the final ACK."""
-        # TODO 01
-        raise NotImplementedError("stage 01 / welcome")
+        if self.state != "SYN_SENT" or not s.syn or s.fin or s.data:
+            return
+        if s.ack != wire(self.nxt):
+            return
+        self.una = self.nxt
+        self.pending.clear()
+        self.rcv = s.seq + 1
+        self.wnd = s.wnd
+        self.state = "ESTABLISHED"
+        self.ack_only()
 
     def in_order(self, s: Segment) -> None:
         """02. Baseline receive rule, called separately in stage 2 only."""
-        # TODO 02
-        raise NotImplementedError("stage 02 / in_order")
+        if unwrap(s.seq, self.rcv) == self.rcv:
+            self.rx.extend(s.data)
+            self.rcv += len(s.data)
+        self.ack_only()
 
     def receive_data(self, s: Segment) -> None:
         """03. Buffer in-window bytes, resolve overlaps, emit one cumulative ACK."""
-        # TODO 03
-        raise NotImplementedError("stage 03 / receive_data")
+        start = unwrap(s.seq, self.rcv)
+        # Clip before advancing rcv so the window stays fixed for this segment.
+        left = max(start, self.rcv)
+        right = min(start + len(s.data), self.rcv + self.capacity)
+        for pos in range(left, right):
+            self.gaps.setdefault(pos, s.data[pos - start])
+
+        while self.rcv in self.gaps:
+            self.rx.append(self.gaps.pop(self.rcv))
+            self.rcv += 1
+        self.ack_only()
 
     def flush(self) -> None:
         """04. Send queued bytes within the current peer window and MSS."""
@@ -71,13 +91,51 @@ class Client:
 
     def passive(self, s: Segment | None) -> None:
         """06. s=None is local close in CLOSE_WAIT, otherwise process FIN/ACK."""
-        # TODO 06
-        raise NotImplementedError("stage 06 / passive")
+        if self.state == "ESTABLISHED" and s is not None and s.fin:
+            if s.seq == wire(self.rcv):
+                self.rcv += 1
+                self.state = "CLOSE_WAIT"
+            self.ack_only()
+        elif self.state == "CLOSE_WAIT" and s is None:
+            self.emit(fin=True)
+            self.state = "LAST_ACK"
+        elif self.state == "LAST_ACK" and s is not None and s.ack == wire(self.nxt):
+            self.una = self.nxt
+            self.pending.clear()
+            self.state = "CLOSED"
 
     def active(self, s: Segment | None) -> None:
         """07. Initiate or advance active close. Handle simultaneous FIN."""
-        # TODO 07
-        raise NotImplementedError("stage 07 / active")
+        if s is None:
+            if self.state == "ESTABLISHED":
+                self.emit(fin=True)
+                self.state = "FIN_WAIT_1"
+            return
+        if self.state not in ("FIN_WAIT_1", "FIN_WAIT_2", "CLOSING", "TIME_WAIT"):
+            return
+
+        # A single segment can acknowledge our FIN and carry the peer's FIN.
+        if s.ack == wire(self.nxt):
+            self.una = self.nxt
+            self.pending.clear()
+            if self.state == "FIN_WAIT_1":
+                self.state = "FIN_WAIT_2"
+            elif self.state == "CLOSING":
+                self.state = "TIME_WAIT"
+                self.deadline = self.now + 2000
+
+        if not s.fin:
+            return
+        if self.state in ("FIN_WAIT_1", "FIN_WAIT_2") and s.seq == wire(self.rcv):
+            self.rcv += 1
+            if self.state == "FIN_WAIT_1":
+                self.state = "CLOSING"
+            else:
+                self.state = "TIME_WAIT"
+                self.deadline = self.now + 2000
+        elif self.state == "TIME_WAIT" and s.seq == wire(self.rcv - 1):
+            self.deadline = self.now + 2000
+        self.ack_only()
 
     def on_timer(self) -> None:
         """08. Retransmit at most one expired entry, then call backoff."""
